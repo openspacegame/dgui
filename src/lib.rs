@@ -38,10 +38,7 @@
 //!     eframe::run_native(
 //!         "counter",
 //!         eframe::NativeOptions::default(),
-//!         Box::new(|cc| {
-//!             // dgui requires single-pass egui.
-//!             cc.egui_ctx
-//!                 .options_mut(|options| options.max_passes = 1.try_into().unwrap());
+//!         Box::new(|_| {
 //!             Ok(Box::new(App { gui: Dgui::new() }))
 //!         }),
 //!     )
@@ -62,8 +59,8 @@
 //!   while it is being built or drawn. State they write is seen the next time
 //!   the tree is built.
 //! - **State is keyed, not retained.** [`Ui::state`] returns a [`State`] handle
-//!   owned by the enclosing [`Ui::scope`]. A scope that isn't built during a
-//!   call to [`Dgui::show`] unmounts, dropping its state and [`Tasks`].
+//!   owned by the enclosing [`Ui::scope`]. A scope absent from every pass of a
+//!   drawn frame unmounts when the runtime next begins a frame.
 //!
 //! # Layout
 //!
@@ -73,9 +70,7 @@
 //!
 //! # Requirements
 //!
-//! - The egui context must use `max_passes = 1`; [`Dgui::show`] panics
-//!   otherwise.
-//! - Call `show` at most once per [`Dgui`] per egui frame, with a finite host
+//! - Call `show` at most once per [`Dgui`] per egui pass, with a finite host
 //!   rectangle.
 #![warn(missing_docs)]
 
@@ -162,14 +157,8 @@ impl Portal<'_, '_> {
         layout.disable_rounding();
         let mut ids = Vec::new();
         let size = [root_rect.width(), root_rect.height()];
-        let layouts = compute_or_reuse_layout(
-            cache,
-            size,
-            &self.nodes,
-            host.ctx(),
-            &mut layout,
-            &mut ids,
-        );
+        let layouts =
+            compute_or_reuse_layout(cache, size, &self.nodes, host.ctx(), &mut layout, &mut ids);
         let mut drawing = scroll::Drawing {
             nodes: &mut self.nodes,
             layouts,
@@ -388,7 +377,7 @@ impl<'frame> Ui<'_, 'frame> {
     /// A scope owns the [`State`]s declared in it and its [`Tasks`]. It is
     /// identified by its key path from the root, so it keeps that state across
     /// frames even if it moves among its siblings. A scope that isn't built
-    /// during a call to [`Dgui::show`] unmounts at the end of that call.
+    /// during any pass of a drawn frame unmounts before the next frame's build.
     ///
     /// Scopes also anchor widget identity: frames are identified by their
     /// order within their scope, so wrapping list items in keyed scopes keeps
@@ -500,6 +489,7 @@ pub struct Dgui {
     next_mount: u64,
     layout_cache: LayoutCache,
     portal_caches: HashMap<egui::Id, LayoutCache>,
+    frame: Option<u64>,
     scopes: HashMap<ScopePath, Scope>,
     #[cfg(test)]
     last_layout: Vec<(egui::Id, Rect)>,
@@ -521,6 +511,7 @@ impl Default for Dgui {
             next_mount: 0,
             layout_cache: LayoutCache::default(),
             portal_caches: HashMap::new(),
+            frame: None,
             scopes: HashMap::from([(Vec::new(), Scope::new(0))]),
             #[cfg(test)]
             last_layout: Vec::new(),
@@ -540,17 +531,15 @@ impl Dgui {
     /// 2. lays it out with a root column that fills the host's available
     ///    rectangle,
     /// 3. draws it into `host`,
-    /// 4. runs the event callbacks collected while drawing,
-    /// 5. unmounts every scope that `build` didn't visit, and
-    /// 6. polls the remaining scopes' [`Tasks`].
+    /// 4. runs the event callbacks collected while drawing, and
+    /// 5. polls the [`Tasks`] of scopes visited in this pass.
     ///
-    /// Call this at most once per runtime per egui frame. Use
+    /// Call this at most once per runtime per egui pass. Use
     /// [`show_styled`](Self::show_styled) to style or size the root.
     ///
     /// # Panics
     ///
-    /// If the egui context's `max_passes` isn't 1, or the host's available
-    /// rectangle is infinite (e.g. directly inside a scroll area).
+    /// If the host's available rectangle is infinite (e.g. directly inside a scroll area).
     pub fn show<'frame>(&mut self, host: &mut egui::Ui, build: impl FnOnce(&mut Ui<'_, 'frame>)) {
         self.show_styled(
             host,
@@ -573,11 +562,21 @@ impl Dgui {
         style: Style,
         build: impl FnOnce(&mut Ui<'_, 'frame>),
     ) {
-        assert_eq!(
-            host.ctx().options(|options| options.max_passes.get()),
-            1,
-            "dgui requires egui max_passes = 1"
-        );
+        let frame = host.ctx().cumulative_frame_nr();
+        if self
+            .frame
+            .replace(frame)
+            .is_some_and(|previous| previous != frame)
+        {
+            // Cancel tasks before releasing any ancestor state they may borrow.
+            for scope in self.scopes.values_mut() {
+                if !scope.visited {
+                    scope.tasks = None;
+                }
+            }
+            self.scopes
+                .retain(|_, scope| std::mem::take(&mut scope.visited));
+        }
         let root_rect = host.available_rect_before_wrap();
         assert!(
             root_rect.is_finite(),
@@ -654,17 +653,14 @@ impl Dgui {
             &mut drawn_portals,
             &mut callbacks,
         );
-        self.portal_caches.retain(|id, _| drawn_portals.contains(id));
+        self.portal_caches
+            .retain(|id, _| drawn_portals.contains(id));
         for callback in callbacks {
             callback();
         }
-        for (path, scope) in &mut self.scopes {
-            if !tree.visited.contains(path) {
-                scope.tasks = None;
-            }
-        }
-        self.scopes.retain(|path, _| tree.visited.contains(path));
-        for scope in self.scopes.values_mut() {
+        for path in tree.visited {
+            let scope = self.scopes.get_mut(&path).unwrap();
+            scope.visited = true;
             if let Some(tasks) = &mut scope.tasks {
                 tasks.poll();
             }

@@ -124,6 +124,7 @@ impl<T: Send + Sync> Deref for StateRead<'_, T> {
 
 pub(crate) struct Scope {
     pub mount: u64,
+    pub visited: bool,
     // Tasks must drop before the states they can access during destruction.
     pub tasks: Option<crate::tasks::TaskSet>,
     owner: Owner<SyncStorage>,
@@ -133,6 +134,7 @@ impl Scope {
     pub fn new(mount: u64) -> Self {
         Self {
             mount,
+            visited: false,
             tasks: None,
             owner: Owner::default(),
             values: HashMap::new(),

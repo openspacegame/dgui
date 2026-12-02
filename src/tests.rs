@@ -188,8 +188,56 @@ fn read_guard_rejects_unmounted_state() {
         ui.scope("child", |ui| state = Some(ui.state("value", || 1)));
     });
     run(&ctx, &mut gui, [100.0, 100.0], vec![], |_| {});
+    run(&ctx, &mut gui, [100.0, 100.0], vec![], |_| {});
     let state = state.unwrap();
     let _guard = state.read();
+}
+
+#[test]
+fn a_scope_can_return_after_a_discard_with_its_draft_and_task() {
+    let ctx = context();
+    ctx.options_mut(|options| options.max_passes = 2.try_into().unwrap());
+    let mut gui = Dgui::new();
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ready_task = ready.clone();
+    let wake = Arc::new(std::sync::Mutex::new(None));
+    let task_wake = wake.clone();
+    let mut saved = None;
+    run(&ctx, &mut gui, [100.0, 100.0], vec![], |ui| {
+        ui.scope("draft", |ui| {
+            let draft = ui.state("value", || 1);
+            saved = Some(draft);
+            ui.tasks().spawn(async move {
+                std::future::poll_fn(|cx| {
+                    *task_wake.lock().unwrap() = Some(cx.waker().clone());
+                    if ready_task.load(Ordering::Relaxed) {
+                        std::task::Poll::Ready(())
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
+                draft.set(42);
+            });
+        });
+    });
+    ready.store(true, Ordering::Relaxed);
+    wake.lock().unwrap().take().unwrap().wake();
+    ctx.run_ui(egui::RawInput::default(), |host| {
+        if ctx.current_pass_index() == 0 {
+            gui.show(host, |_| {});
+            assert_eq!(saved.unwrap().get(), 1);
+            ctx.request_discard("reveal the draft");
+        } else {
+            gui.show(host, |ui| {
+                ui.scope("draft", |ui| {
+                    assert_eq!(ui.state("value", || 0).get(), 1);
+                })
+            });
+        }
+    })
+    .drop_without_applying_deltas();
+    assert_eq!(saved.unwrap().get(), 42);
 }
 
 #[test]
@@ -276,6 +324,7 @@ fn unmount_cancels_tasks_before_states_and_stale_handles_cannot_spawn() {
             });
         });
     });
+    run(&ctx, &mut gui, [100.0, 100.0], vec![], |_| {});
     run(&ctx, &mut gui, [100.0, 100.0], vec![], |_| {});
     assert_eq!(parent.unwrap().get(), 1);
     tasks.unwrap().spawn(async { panic!("unmounted task ran") });
@@ -456,6 +505,9 @@ fn keyed_scopes_survive_reordering_and_release_values_on_unmount() {
     assert_eq!(handles[&2].get(), 22);
     assert_eq!(drops.load(Ordering::Relaxed), 0);
     let stale = handles[&2];
+    run(&ctx, &mut gui, [400.0, 300.0], vec![], |ui| {
+        ui.scope(1, |_| {})
+    });
     run(&ctx, &mut gui, [400.0, 300.0], vec![], |ui| {
         ui.scope(1, |_| {})
     });
@@ -1343,6 +1395,7 @@ fn unmounting_portal_scope_cancels_tasks_and_drops_state() {
 
     mount(&mut gui, true);
     assert_eq!(dropped.load(Ordering::SeqCst), 0);
+    mount(&mut gui, false);
     mount(&mut gui, false);
     assert_eq!(dropped.load(Ordering::SeqCst), 2);
 }

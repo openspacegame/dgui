@@ -66,7 +66,7 @@ fn sign_in<'a>(ui: &mut Ui<'_, 'a>) -> Frame<'a> {
         })
 }
 
-// In your eframe app, with egui's `max_passes = 1`:
+// In your eframe app:
 self.gui.show(ui, |ui| {
     ui.scope("sign_in", |ui| {
         let frame = sign_in(ui);
