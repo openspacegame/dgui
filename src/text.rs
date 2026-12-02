@@ -53,6 +53,97 @@ pub enum TextAlign {
     End,
 }
 
+/// One styled run inside a multi-span [`Text`] leaf.
+///
+/// Unset typography and color fields inherit from the enclosing [`Text`] leaf.
+#[derive(Clone, Debug)]
+pub struct TextSpan {
+    text: String,
+    font: Option<FontSelection>,
+    family: Option<FontFamily>,
+    color: Option<Color32>,
+    background: Option<Color32>,
+    italics: bool,
+    underline: bool,
+    strikethrough: bool,
+}
+
+impl TextSpan {
+    /// Create a span inheriting font, family, and color from its parent [`Text`].
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            font: None,
+            family: None,
+            color: None,
+            background: None,
+            italics: false,
+            underline: false,
+            strikethrough: false,
+        }
+    }
+
+    /// Override the semantic text style or explicit font for this span.
+    pub fn font(mut self, font: impl Into<FontSelection>) -> Self {
+        self.font = Some(font.into());
+        self
+    }
+
+    /// Override the font family while preserving the resolved font size.
+    pub fn font_family(mut self, family: FontFamily) -> Self {
+        self.family = Some(family);
+        self
+    }
+
+    /// Override the foreground text color for this span.
+    pub fn color(mut self, color: Color32) -> Self {
+        self.color = Some(color);
+        self
+    }
+
+    /// Highlight this span behind its glyphs, such as for inline code.
+    pub fn background(mut self, color: Color32) -> Self {
+        self.background = Some(color);
+        self
+    }
+
+    /// Render this span with oblique italic styling.
+    pub fn italics(mut self, italics: bool) -> Self {
+        self.italics = italics;
+        self
+    }
+
+    /// Draw a baseline underline using the resolved foreground color.
+    pub fn underline(mut self, underline: bool) -> Self {
+        self.underline = underline;
+        self
+    }
+
+    /// Draw a strikethrough line using the resolved foreground color.
+    pub fn strikethrough(mut self, strikethrough: bool) -> Self {
+        self.strikethrough = strikethrough;
+        self
+    }
+}
+
+impl PartialEq for TextSpan {
+    fn eq(&self, other: &Self) -> bool {
+        let same_font = match (&self.font, &other.font) {
+            (None, None) => true,
+            (Some(a), Some(b)) => same_font_selection(a, b),
+            _ => false,
+        };
+        same_font
+            && self.text == other.text
+            && self.family == other.family
+            && self.color == other.color
+            && self.background == other.background
+            && self.italics == other.italics
+            && self.underline == other.underline
+            && self.strikethrough == other.strikethrough
+    }
+}
+
 /// A text leaf whose measurement and painting use the same policies.
 ///
 /// Typography is explicit, not inherited from parent frames. Semantic egui
@@ -61,6 +152,7 @@ pub enum TextAlign {
 #[derive(Clone)]
 pub struct Text {
     value: String,
+    spans: Option<Vec<TextSpan>>,
     width_samples: Option<std::sync::Arc<[String]>>,
     font: FontSelection,
     family: Option<FontFamily>,
@@ -76,6 +168,27 @@ impl Text {
     pub fn new(value: impl Into<String>) -> Self {
         Self {
             value: value.into(),
+            spans: None,
+            width_samples: None,
+            font: FontSelection::Style(TextStyle::Body),
+            family: None,
+            color: None,
+            whitespace: WhiteSpace::Normal,
+            wrapping: OverflowWrap::Normal,
+            overflow: TextOverflow::Clip,
+            align: TextAlign::Start,
+        }
+    }
+
+    /// Multi-span rich text sharing one whitespace, wrapping, and alignment policy.
+    ///
+    /// Span style fields left unset inherit from this [`Text`] leaf.
+    pub fn spans(spans: impl IntoIterator<Item = TextSpan>) -> Self {
+        let spans: Vec<TextSpan> = spans.into_iter().collect();
+        let value: String = spans.iter().map(|span| span.text.as_str()).collect();
+        Self {
+            value,
+            spans: Some(spans),
             width_samples: None,
             font: FontSelection::Style(TextStyle::Body),
             family: None,
@@ -281,15 +394,356 @@ impl Text {
         lines.join("\n")
     }
 
+    fn halign(&self) -> egui::Align {
+        match self.align {
+            TextAlign::Start => egui::Align::Min,
+            TextAlign::Center => egui::Align::Center,
+            TextAlign::End => egui::Align::Max,
+        }
+    }
+
+    fn base_format(&self, ctx: &egui::Context) -> egui::text::TextFormat {
+        egui::text::TextFormat {
+            font_id: self.font_id(ctx),
+            color: self.tint(ctx),
+            ..Default::default()
+        }
+    }
+
+    fn span_formats(&self, ctx: &egui::Context, spans: &[TextSpan]) -> Vec<egui::text::TextFormat> {
+        let style = ctx.global_style();
+        let default_color = self.color.unwrap_or_else(|| style.visuals.text_color());
+        spans
+            .iter()
+            .map(|span| {
+                let mut font_id = span
+                    .font
+                    .as_ref()
+                    .unwrap_or(&self.font)
+                    .clone()
+                    .resolve(&style);
+                if let Some(family) = span.family.as_ref().or(self.family.as_ref()) {
+                    font_id.family = family.clone();
+                }
+                let color = span.color.unwrap_or(default_color);
+                egui::text::TextFormat {
+                    font_id,
+                    color,
+                    background: span.background.unwrap_or(Color32::TRANSPARENT),
+                    italics: span.italics,
+                    underline: if span.underline {
+                        egui::Stroke::new(1.0, color)
+                    } else {
+                        egui::Stroke::NONE
+                    },
+                    strikethrough: if span.strikethrough {
+                        egui::Stroke::new(1.0, color)
+                    } else {
+                        egui::Stroke::NONE
+                    },
+                    ..Default::default()
+                }
+            })
+            .collect()
+    }
+
+    fn normalize_spans(&self, spans: &[TextSpan]) -> NormalizedSpans {
+        let mut plain = String::with_capacity(self.value.len());
+        let mut runs: Vec<(usize, std::ops::Range<usize>)> = Vec::with_capacity(spans.len());
+        let preserves = self.preserves_spaces();
+        let pre_line = self.whitespace == WhiteSpace::PreLine;
+        let mut pending_space: Option<usize> = None;
+
+        let push_char = |plain: &mut String,
+                         runs: &mut Vec<(usize, std::ops::Range<usize>)>,
+                         span_index: usize,
+                         ch: char| {
+            let start = plain.len();
+            plain.push(ch);
+            let end = plain.len();
+            if let Some((last_span, last_range)) = runs.last_mut()
+                && *last_span == span_index
+                && last_range.end == start
+            {
+                last_range.end = end;
+            } else {
+                runs.push((span_index, start..end));
+            }
+        };
+
+        for (span_index, span) in spans.iter().enumerate() {
+            let text = span.text.replace("\r\n", "\n").replace('\r', "\n");
+            if preserves {
+                if !text.is_empty() {
+                    let start = plain.len();
+                    plain.push_str(&text);
+                    runs.push((span_index, start..plain.len()));
+                }
+                continue;
+            }
+            for ch in text.chars() {
+                if ch == '\n' && pre_line {
+                    push_char(&mut plain, &mut runs, span_index, '\n');
+                    pending_space = None;
+                } else if matches!(ch, ' ' | '\t' | '\n' | '\u{000c}') {
+                    if pending_space.is_none() {
+                        pending_space = Some(span_index);
+                    }
+                } else {
+                    if let Some(space_span) = pending_space.take()
+                        && !plain.is_empty()
+                        && !plain.ends_with('\n')
+                    {
+                        push_char(&mut plain, &mut runs, space_span, ' ');
+                    }
+                    push_char(&mut plain, &mut runs, span_index, ch);
+                }
+            }
+        }
+
+        NormalizedSpans { plain, runs }
+    }
+
+    fn trim_range_end(
+        &self,
+        plain: &str,
+        range: std::ops::Range<usize>,
+    ) -> std::ops::Range<usize> {
+        if self.preserves_spaces() {
+            return range;
+        }
+        let trimmed = plain[range.clone()].trim_end_matches([' ', '\t']);
+        range.start..(range.start + trimmed.len())
+    }
+
+    fn trim_range_start(
+        &self,
+        plain: &str,
+        range: std::ops::Range<usize>,
+    ) -> std::ops::Range<usize> {
+        if self.preserves_spaces() {
+            return range;
+        }
+        let slice = &plain[range.clone()];
+        let trimmed = slice.trim_start_matches([' ', '\t']);
+        let offset = slice.len() - trimmed.len();
+        (range.start + offset)..range.end
+    }
+
+    fn spans_job(
+        &self,
+        norm: &NormalizedSpans,
+        formats: &[egui::text::TextFormat],
+        base: &egui::text::TextFormat,
+        lines: &[std::ops::Range<usize>],
+        halign: egui::Align,
+        wrap_width: f32,
+    ) -> egui::text::LayoutJob {
+        let mut job = egui::text::LayoutJob {
+            halign,
+            ..Default::default()
+        };
+        job.wrap.max_width = wrap_width;
+        let mut appended = false;
+        for (line_idx, line) in lines.iter().enumerate() {
+            if line_idx > 0 {
+                job.append("\n", 0.0, base.clone());
+                appended = true;
+            }
+            for (span_index, run_range) in &norm.runs {
+                if run_range.end <= line.start {
+                    continue;
+                }
+                if run_range.start >= line.end {
+                    break;
+                }
+                let start = run_range.start.max(line.start);
+                let end = run_range.end.min(line.end);
+                if start < end {
+                    job.append(&norm.plain[start..end], 0.0, formats[*span_index].clone());
+                    appended = true;
+                }
+            }
+        }
+        if !appended {
+            job.append("", 0.0, base.clone());
+        }
+        job
+    }
+
+    fn measure_span_range(
+        &self,
+        ctx: &egui::Context,
+        norm: &NormalizedSpans,
+        formats: &[egui::text::TextFormat],
+        base: &egui::text::TextFormat,
+        range: std::ops::Range<usize>,
+    ) -> f32 {
+        if range.is_empty() {
+            return 0.0;
+        }
+        let job = self.spans_job(
+            norm,
+            formats,
+            base,
+            &[range],
+            egui::Align::Min,
+            f32::INFINITY,
+        );
+        ctx.fonts_mut(|fonts| fonts.layout_job(job)).size().x
+    }
+
+    fn min_width_spans(
+        &self,
+        ctx: &egui::Context,
+        norm: &NormalizedSpans,
+        formats: &[egui::text::TextFormat],
+        base: &egui::text::TextFormat,
+    ) -> f32 {
+        let mut max_width = 0.0_f32;
+        for para in paragraph_ranges(&norm.plain) {
+            if !self.wraps() {
+                max_width = max_width.max(self.measure_span_range(ctx, norm, formats, base, para));
+                continue;
+            }
+            let slice = &norm.plain[para.clone()];
+            if self.wrapping == OverflowWrap::Anywhere {
+                for (offset, grapheme) in slice.grapheme_indices(true) {
+                    let range = self.trim_range_end(
+                        &norm.plain,
+                        (para.start + offset)..(para.start + offset + grapheme.len()),
+                    );
+                    max_width =
+                        max_width.max(self.measure_span_range(ctx, norm, formats, base, range));
+                }
+            } else {
+                let mut start = 0;
+                for (end, _) in unicode_linebreak::linebreaks(slice) {
+                    let range = self
+                        .trim_range_end(&norm.plain, (para.start + start)..(para.start + end));
+                    max_width =
+                        max_width.max(self.measure_span_range(ctx, norm, formats, base, range));
+                    start = end;
+                }
+            }
+        }
+        max_width
+    }
+
+    fn wrapped_span_lines(
+        &self,
+        ctx: &egui::Context,
+        norm: &NormalizedSpans,
+        formats: &[egui::text::TextFormat],
+        base: &egui::text::TextFormat,
+        width: f32,
+    ) -> Vec<std::ops::Range<usize>> {
+        let paragraphs = paragraph_ranges(&norm.plain);
+        if !self.wraps() || !width.is_finite() {
+            return paragraphs;
+        }
+        let full_job = self.spans_job(
+            norm,
+            formats,
+            base,
+            &paragraphs,
+            egui::Align::Min,
+            f32::INFINITY,
+        );
+        if ctx.fonts_mut(|fonts| fonts.layout_job(full_job)).size().x <= width {
+            return paragraphs;
+        }
+        let mut lines = Vec::new();
+        for para in paragraphs {
+            let mut line: Option<std::ops::Range<usize>> = None;
+            let para_slice = &norm.plain[para.clone()];
+            let mut piece_start = 0;
+            for (piece_end, _) in unicode_linebreak::linebreaks(para_slice) {
+                let abs_piece = (para.start + piece_start)..(para.start + piece_end);
+                piece_start = piece_end;
+                if let Some(current) = &line {
+                    let candidate = self.trim_range_end(&norm.plain, current.start..abs_piece.end);
+                    if self.measure_span_range(ctx, norm, formats, base, candidate) > width {
+                        lines.push(self.trim_range_end(&norm.plain, current.clone()));
+                        line = None;
+                    }
+                }
+                let piece = if line.is_none() {
+                    self.trim_range_start(&norm.plain, abs_piece)
+                } else {
+                    abs_piece
+                };
+                if self.wrapping == OverflowWrap::Anywhere
+                    && self.measure_span_range(
+                        ctx,
+                        norm,
+                        formats,
+                        base,
+                        self.trim_range_end(&norm.plain, piece.clone()),
+                    ) > width
+                {
+                    for (offset, grapheme) in norm.plain[piece.clone()].grapheme_indices(true) {
+                        let g_start = piece.start + offset;
+                        let g_end = g_start + grapheme.len();
+                        if let Some(current) = &line {
+                            let candidate =
+                                self.trim_range_end(&norm.plain, current.start..g_end);
+                            if self.measure_span_range(ctx, norm, formats, base, candidate) > width
+                            {
+                                lines.push(self.trim_range_end(&norm.plain, current.clone()));
+                                line = None;
+                            }
+                        }
+                        line = Some(match line {
+                            Some(current) => current.start..g_end,
+                            None => g_start..g_end,
+                        });
+                    }
+                } else if !piece.is_empty() || line.is_some() {
+                    line = Some(match line {
+                        Some(current) => current.start..piece.end,
+                        None => piece,
+                    });
+                }
+            }
+            lines.push(
+                line.map(|current| self.trim_range_end(&norm.plain, current))
+                    .unwrap_or(para.start..para.start),
+            );
+        }
+        lines
+    }
+
     pub(crate) fn measure(&self, ctx: &egui::Context, input: MeasureInput) -> [f32; 2] {
-        let text = self.normalized();
-        let width = input.known[0].unwrap_or_else(|| match input.available[0] {
-            AvailableSpace::MinContent => self.min_width(ctx, &text),
-            AvailableSpace::MaxContent => f32::INFINITY,
-            AvailableSpace::Definite(width) => width,
-        });
-        let wrapped = self.wrapped(ctx, &text, width.max(0.0));
-        let mut size = self.unwrapped(ctx, &wrapped).size();
+        let mut size = if let Some(spans) = &self.spans {
+            let norm = self.normalize_spans(spans);
+            let formats = self.span_formats(ctx, spans);
+            let base = self.base_format(ctx);
+            let width = input.known[0].unwrap_or_else(|| match input.available[0] {
+                AvailableSpace::MinContent => self.min_width_spans(ctx, &norm, &formats, &base),
+                AvailableSpace::MaxContent => f32::INFINITY,
+                AvailableSpace::Definite(width) => width,
+            });
+            let lines = self.wrapped_span_lines(ctx, &norm, &formats, &base, width.max(0.0));
+            let job = self.spans_job(
+                &norm,
+                &formats,
+                &base,
+                &lines,
+                self.halign(),
+                f32::INFINITY,
+            );
+            ctx.fonts_mut(|fonts| fonts.layout_job(job)).size()
+        } else {
+            let text = self.normalized();
+            let width = input.known[0].unwrap_or_else(|| match input.available[0] {
+                AvailableSpace::MinContent => self.min_width(ctx, &text),
+                AvailableSpace::MaxContent => f32::INFINITY,
+                AvailableSpace::Definite(width) => width,
+            });
+            let wrapped = self.wrapped(ctx, &text, width.max(0.0));
+            self.unwrapped(ctx, &wrapped).size()
+        };
         if input.known[0].is_none() {
             if let Some(samples) = &self.width_samples {
                 size.x = samples
@@ -303,39 +757,63 @@ impl Text {
 
     pub(crate) fn paint(&self, ui: &mut egui::Ui, rect: egui::Rect, overflow: [Overflow; 2]) {
         let ctx = ui.ctx();
-        let text = self.normalized();
         let elide = self.overflow == TextOverflow::Ellipsis
             && !self.wraps()
             && overflow[0] != Overflow::Visible;
-        let galley = if elide {
-            let mut job = egui::text::LayoutJob::simple(
-                text,
-                self.font_id(ctx),
-                self.tint(ctx),
-                rect.width(),
-            );
-            job.halign = match self.align {
-                TextAlign::Start => egui::Align::Min,
-                TextAlign::Center => egui::Align::Center,
-                TextAlign::End => egui::Align::Max,
+        let galley = if let Some(spans) = &self.spans {
+            let norm = self.normalize_spans(spans);
+            let formats = self.span_formats(ctx, spans);
+            let base = self.base_format(ctx);
+            let mut job = if elide {
+                let paragraphs = paragraph_ranges(&norm.plain);
+                let mut job = self.spans_job(
+                    &norm,
+                    &formats,
+                    &base,
+                    &paragraphs,
+                    self.halign(),
+                    rect.width(),
+                );
+                job.wrap.max_rows = 1;
+                job.wrap.break_anywhere = true;
+                job
+            } else {
+                let lines = self.wrapped_span_lines(ctx, &norm, &formats, &base, rect.width());
+                self.spans_job(
+                    &norm,
+                    &formats,
+                    &base,
+                    &lines,
+                    self.halign(),
+                    f32::INFINITY,
+                )
             };
-            job.wrap.max_rows = 1;
-            job.wrap.break_anywhere = true;
+            job.halign = self.halign();
             ctx.fonts_mut(|fonts| fonts.layout_job(job))
         } else {
-            let wrapped = self.wrapped(ctx, &text, rect.width());
-            let mut job = egui::text::LayoutJob::simple(
-                wrapped,
-                self.font_id(ctx),
-                self.tint(ctx),
-                f32::INFINITY,
-            );
-            job.halign = match self.align {
-                TextAlign::Start => egui::Align::Min,
-                TextAlign::Center => egui::Align::Center,
-                TextAlign::End => egui::Align::Max,
-            };
-            ctx.fonts_mut(|fonts| fonts.layout_job(job))
+            let text = self.normalized();
+            if elide {
+                let mut job = egui::text::LayoutJob::simple(
+                    text,
+                    self.font_id(ctx),
+                    self.tint(ctx),
+                    rect.width(),
+                );
+                job.halign = self.halign();
+                job.wrap.max_rows = 1;
+                job.wrap.break_anywhere = true;
+                ctx.fonts_mut(|fonts| fonts.layout_job(job))
+            } else {
+                let wrapped = self.wrapped(ctx, &text, rect.width());
+                let mut job = egui::text::LayoutJob::simple(
+                    wrapped,
+                    self.font_id(ctx),
+                    self.tint(ctx),
+                    f32::INFINITY,
+                );
+                job.halign = self.halign();
+                ctx.fonts_mut(|fonts| fonts.layout_job(job))
+            }
         };
         let x = match self.align {
             TextAlign::Start => rect.left(),
@@ -351,16 +829,38 @@ impl Text {
     }
 }
 
+struct NormalizedSpans {
+    plain: String,
+    runs: Vec<(usize, std::ops::Range<usize>)>,
+}
+
+fn paragraph_ranges(plain: &str) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    for (index, byte) in plain.bytes().enumerate() {
+        if byte == b'\n' {
+            ranges.push(start..index);
+            start = index + 1;
+        }
+    }
+    ranges.push(start..plain.len());
+    ranges
+}
+
+fn same_font_selection(a: &FontSelection, b: &FontSelection) -> bool {
+    match (a, b) {
+        (FontSelection::Default, FontSelection::Default) => true,
+        (FontSelection::FontId(a), FontSelection::FontId(b)) => a == b,
+        (FontSelection::Style(a), FontSelection::Style(b)) => a == b,
+        _ => false,
+    }
+}
+
 impl PartialEq for Text {
     fn eq(&self, other: &Self) -> bool {
-        let same_font = match (&self.font, &other.font) {
-            (FontSelection::Default, FontSelection::Default) => true,
-            (FontSelection::FontId(a), FontSelection::FontId(b)) => a == b,
-            (FontSelection::Style(a), FontSelection::Style(b)) => a == b,
-            _ => false,
-        };
-        same_font
+        same_font_selection(&self.font, &other.font)
             && self.value == other.value
+            && self.spans == other.spans
             && self.width_samples == other.width_samples
             && self.family == other.family
             && self.color == other.color
@@ -452,5 +952,86 @@ mod tests {
             assert_eq!(heights, [measured.get()]);
             output.drop_without_applying_deltas();
         }
+    }
+
+    #[test]
+    fn spans_normalize_whitespace_without_bleeding_styled_spaces() {
+        let text = Text::spans([
+            TextSpan::new("  see  "),
+            TextSpan::new("code()").background(Color32::DARK_GRAY),
+            TextSpan::new("  now  "),
+        ]);
+        let norm = text.normalize_spans(text.spans.as_ref().unwrap());
+        assert_eq!(norm.plain, "see code() now");
+        assert_eq!(
+            norm.runs
+                .iter()
+                .map(|(span, range)| (*span, &norm.plain[range.clone()]))
+                .collect::<Vec<_>>(),
+            vec![(0, "see "), (1, "code()"), (2, " now")]
+        );
+    }
+
+    #[test]
+    fn spans_measurement_and_painting_agree_at_fractional_widths_and_zoom() {
+        for zoom in [1.0, 1.25, 2.0] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(zoom);
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            let measured = std::cell::Cell::new(0.0);
+            let output = ctx.run_ui(Default::default(), |ui| {
+                let text = Text::spans([
+                    TextSpan::new("Dispatch "),
+                    TextSpan::new("Unifleet Freighter 1")
+                        .font_family(FontFamily::Monospace)
+                        .background(Color32::from_rgb(30, 40, 50)),
+                    TextSpan::new(" to "),
+                    TextSpan::new("Sol Civic Hub")
+                        .italics(true)
+                        .underline(true),
+                    TextSpan::new("."),
+                ])
+                .white_space(WhiteSpace::PreLine)
+                .overflow_wrap(OverflowWrap::Anywhere);
+                measured.set(
+                    text.measure(
+                        &ctx,
+                        MeasureInput {
+                            known: [Some(93.5), None],
+                            available: [
+                                AvailableSpace::Definite(93.5),
+                                AvailableSpace::MaxContent,
+                            ],
+                        },
+                    )[1],
+                );
+                text.paint(
+                    ui,
+                    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(93.5, 400.0)),
+                    [Overflow::Visible; 2],
+                );
+            });
+            let heights: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.size().y),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(heights, [measured.get()]);
+            assert!(measured.get() > 20.0);
+            output.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn spans_equality_tracks_text_and_style_changes() {
+        let a = Text::spans([TextSpan::new("hi").italics(true)]);
+        let b = Text::spans([TextSpan::new("hi").italics(true)]);
+        let c = Text::spans([TextSpan::new("hi").strikethrough(true)]);
+        assert!(a == b);
+        assert!(a != c);
+        assert_eq!(a.value(), "hi");
     }
 }

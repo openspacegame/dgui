@@ -93,7 +93,7 @@ pub use style::{
     Align, AlignContent, BoxSizing, Color, Direction, Justify, Length, Overflow, Style,
 };
 pub use tasks::Tasks;
-pub use text::{OverflowWrap, Text, TextAlign, TextOverflow, WhiteSpace};
+pub use text::{OverflowWrap, Text, TextAlign, TextOverflow, TextSpan, WhiteSpace};
 pub use virtual_list::VirtualList;
 
 use ahash::{AHashMap as HashMap, AHashSet as HashSet};
