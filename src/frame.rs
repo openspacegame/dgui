@@ -107,6 +107,13 @@ impl<'a> Frame<'a> {
         measure: impl Fn(&egui::Context, MeasureInput) -> [f32; 2] + 'a,
         draw: impl FnOnce(&mut Canvas<'_, 'a>) + 'a,
     ) -> Self {
+        Self::canvas_with_id(move |ctx, _, input| measure(ctx, input), draw)
+    }
+
+    pub(crate) fn canvas_with_id(
+        measure: impl Fn(&egui::Context, egui::Id, MeasureInput) -> [f32; 2] + 'a,
+        draw: impl FnOnce(&mut Canvas<'_, 'a>) + 'a,
+    ) -> Self {
         Self {
             content: crate::Content::Canvas(CanvasContent {
                 measure: Box::new(measure),

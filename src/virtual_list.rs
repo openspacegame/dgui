@@ -1,5 +1,6 @@
-//! Virtual rows with declared extents and stable scroll anchoring.
+//! Virtual rows with fixed or dynamically measured extents and stable scroll anchoring.
 
+use ahash::{AHashMap, AHashSet};
 use std::{
     hash::Hash,
     sync::{Arc, Mutex},
@@ -7,18 +8,39 @@ use std::{
 
 use crate::{AvailableSpace, Dgui, Frame, Length, Overflow, Style, Ui};
 
+enum HeightMode {
+    Fixed(Vec<f32>),
+    Dynamic { count: usize, estimated: f32 },
+}
+
+impl HeightMode {
+    fn len(&self) -> usize {
+        match self {
+            Self::Fixed(heights) => heights.len(),
+            Self::Dynamic { count, .. } => *count,
+        }
+    }
+}
+
 /// A scrolling viewport that constructs only intersecting rows and overscan.
 ///
-/// Each height includes all row padding. Contents are clipped to that height.
+/// Use [`VirtualList::new`] or [`VirtualList::uniform`] when row heights are known
+/// upfront (contents are clipped to the declared height), or [`VirtualList::dynamic`]
+/// to measure each row's natural height as it enters the viewport and cache it by key.
+///
 /// Keys identify rows across insertions and sorting. Keep persistent state and
 /// tasks in an ancestor scope: rows outside the viewport unmount.
-/// Give the resulting frame a bounded height, or let it grow in a bounded column.
+/// Give the resulting frame a bounded height, let it grow in a bounded column,
+/// or enable [`auto_height`](Self::auto_height) inside a `max_height`-bounded container.
 pub struct VirtualList<'a> {
-    heights: Vec<f32>,
+    mode: HeightMode,
     key: Box<dyn Fn(usize) -> egui::Id + 'a>,
     row: Box<dyn FnMut(&mut Ui<'_, 'a>, usize) + 'a>,
     reveal: Option<egui::Id>,
     header: Option<(f32, Box<dyn FnOnce(&mut Ui<'_, 'a>) + 'a>)>,
+    gap: f32,
+    follow_end: bool,
+    auto_height: bool,
 }
 
 impl<'a> VirtualList<'a> {
@@ -35,11 +57,14 @@ impl<'a> VirtualList<'a> {
                 .all(|height| height.is_finite() && *height > 0.0)
         );
         Self {
-            heights,
+            mode: HeightMode::Fixed(heights),
             key: Box::new(move |index| egui::Id::new(crate::hash(key(index)))),
             row: Box::new(row),
             reveal: None,
             header: None,
+            gap: 0.0,
+            follow_end: false,
+            auto_height: false,
         }
     }
 
@@ -52,6 +77,53 @@ impl<'a> VirtualList<'a> {
     ) -> Self {
         assert!(height.is_finite() && height > 0.0);
         Self::new(std::iter::repeat_n(height, count), key, row)
+    }
+
+    /// Construct a list whose row heights are measured naturally as rows enter the viewport.
+    ///
+    /// `estimated_height` is used for unmeasured rows until they are laid out; it must
+    /// be positive and finite. Cached measurements clear automatically when the viewport
+    /// width changes.
+    pub fn dynamic<K: Hash>(
+        count: usize,
+        estimated_height: f32,
+        key: impl Fn(usize) -> K + 'a,
+        row: impl FnMut(&mut Ui<'_, 'a>, usize) + 'a,
+    ) -> Self {
+        assert!(estimated_height.is_finite() && estimated_height > 0.0);
+        Self {
+            mode: HeightMode::Dynamic {
+                count,
+                estimated: estimated_height,
+            },
+            key: Box::new(move |index| egui::Id::new(crate::hash(key(index)))),
+            row: Box::new(row),
+            reveal: None,
+            header: None,
+            gap: 0.0,
+            follow_end: false,
+            auto_height: false,
+        }
+    }
+
+    /// Vertical spacing in logical points inserted between consecutive rows.
+    pub fn gap(mut self, gap: f32) -> Self {
+        assert!(gap.is_finite() && gap >= 0.0);
+        self.gap = gap;
+        self
+    }
+
+    /// Follow the bottom of the list when already scrolled to the end.
+    pub fn follow_end(mut self, enabled: bool) -> Self {
+        self.follow_end = enabled;
+        self
+    }
+
+    /// Report the list's total content height as its intrinsic height instead of `0`,
+    /// so it sizes naturally inside an `Auto`-height, `max_height`-bounded container.
+    pub fn auto_height(mut self, enabled: bool) -> Self {
+        self.auto_height = enabled;
+        self
     }
 
     /// Reveal a row with minimal scrolling. Supply this only for a new request.
@@ -72,19 +144,56 @@ impl<'a> VirtualList<'a> {
 
     /// Build a frame that owns its vertical scroll viewport.
     pub fn frame(mut self) -> Frame<'a> {
-        let keys: Vec<_> = (0..self.heights.len()).map(&self.key).collect();
+        let count = self.mode.len();
+        let keys: Vec<_> = (0..count).map(&self.key).collect();
         let header_height = self.header.as_ref().map_or(0.0, |(height, _)| *height);
-        let offsets: Vec<_> = offsets(&self.heights)
-            .into_iter()
-            .map(|offset| offset + header_height)
-            .collect();
-        Frame::canvas(
-            move |_, input| {
+        let gap = self.gap;
+        let auto_height = self.auto_height;
+        let follow_end = self.follow_end;
+
+        let measure_keys = keys.clone();
+        let measure_mode = match &self.mode {
+            HeightMode::Fixed(heights) => HeightMode::Fixed(heights.clone()),
+            HeightMode::Dynamic { count, estimated } => HeightMode::Dynamic {
+                count: *count,
+                estimated: *estimated,
+            },
+        };
+
+        let mut frame = Frame::canvas_with_id(
+            move |ctx, id, input| {
                 let width = input.known[0].unwrap_or(match input.available[0] {
                     AvailableSpace::Definite(width) => width,
                     AvailableSpace::MinContent | AvailableSpace::MaxContent => 0.0,
                 });
-                [width, 0.0]
+                let height = if auto_height {
+                    match &measure_mode {
+                        HeightMode::Fixed(heights) => {
+                            *offsets_with_gap(heights, gap, header_height).last().unwrap()
+                        }
+                        HeightMode::Dynamic { estimated, .. } => {
+                            let memory_id = id.with("virtual-memory");
+                            let total = ctx.data(|data| {
+                                data.get_temp::<ListMemory>(memory_id).map(|memory| {
+                                    let heights =
+                                        resolve_dynamic_heights(&measure_keys, &memory, *estimated);
+                                    *offsets_with_gap(&heights, gap, header_height)
+                                        .last()
+                                        .unwrap()
+                                })
+                            });
+                            total.unwrap_or_else(|| {
+                                let heights = vec![*estimated; measure_keys.len()];
+                                *offsets_with_gap(&heights, gap, header_height)
+                                    .last()
+                                    .unwrap()
+                            })
+                        }
+                    }
+                } else {
+                    0.0
+                };
+                [width, height]
             },
             move |canvas| {
                 let memory_id = canvas.id.with("virtual-memory");
@@ -93,85 +202,216 @@ impl<'a> VirtualList<'a> {
                         .unwrap_or_default()
                 });
                 let viewport_height = canvas.content_rect.height();
+                let is_dynamic = matches!(self.mode, HeightMode::Dynamic { .. });
+
+                if is_dynamic
+                    && let Some(prev_width) = memory.measured_width
+                    && (canvas.content_rect.width() - prev_width).abs() > 0.5
+                {
+                    memory.measured.clear();
+                }
+
+                let mut heights = match &self.mode {
+                    HeightMode::Fixed(fixed) => fixed.clone(),
+                    HeightMode::Dynamic { estimated, .. } => {
+                        resolve_dynamic_heights(&keys, &memory, *estimated)
+                    }
+                };
+                let mut offsets = offsets_with_gap(&heights, gap, header_height);
+                let total_height = *offsets.last().unwrap();
+
+                let was_at_bottom = if memory.initialized {
+                    let prev_total = *memory.offsets.last().unwrap_or(&0.0);
+                    memory.top + memory.viewport_height >= prev_total - 1.5
+                } else {
+                    true
+                };
+
+                let pending = memory.pending_offset.take();
                 let changed = memory.keys != keys || memory.offsets != offsets;
-                let mut top = if changed {
+                let mut top = if let Some(forced) = pending {
+                    forced
+                } else if follow_end && was_at_bottom && self.reveal.is_none() {
+                    (total_height - viewport_height).max(0.0)
+                } else if changed {
                     anchored_top(&memory, &keys, &offsets)
                 } else {
                     memory.top
                 };
+
                 let reveal = self
                     .reveal
                     .and_then(|key| keys.iter().position(|value| *value == key));
                 if let Some(index) = reveal {
                     top = reveal_top(top, viewport_height, offsets[index], offsets[index + 1]);
                 }
-                top = top.clamp(0.0, (offsets.last().unwrap() - viewport_height).max(0.0));
+                top = top.clamp(0.0, (total_height - viewport_height).max(0.0));
+
                 let mut scroll = egui::ScrollArea::vertical()
                     .id_salt(canvas.id.with("virtual-scroll"))
                     .min_scrolled_width(0.0)
                     .min_scrolled_height(0.0)
                     .auto_shrink([false, false]);
-                if changed || reveal.is_some() || top != memory.top {
+                let force_scroll = pending.is_some()
+                    || changed
+                    || reveal.is_some()
+                    || (follow_end && was_at_bottom && (top - memory.top).abs() > 0.25)
+                    || (top - memory.top).abs() > 0.25;
+                if force_scroll {
                     scroll = scroll.vertical_scroll_offset(top);
                 }
+
+                let has_header = self.header.is_some();
+                let mut rendered_range = 0..0;
+                let mut measured_children = Vec::new();
+                let mut inner_width = canvas.content_rect.width();
+
                 let output = scroll.show_viewport(canvas.ui, |host, viewport| {
+                    inner_width = host.available_width();
                     let range = visible_rows(&offsets, viewport.min.y, viewport.max.y);
-                    let style = Style::column()
-                        .width(Length::Percent(1.0))
-                        .height(*offsets.last().unwrap());
-                    memory
-                        .runtime
-                        .lock()
-                        .unwrap()
-                        .show_styled(host, style, |ui| {
-                            if let Some((height, header)) = self.header.take() {
-                                ui.scope("header", |ui| {
+                    rendered_range = range.clone();
+                    let style = if is_dynamic {
+                        Style::column()
+                            .width(Length::Percent(1.0))
+                            .min_height(total_height)
+                    } else {
+                        Style::column()
+                            .width(Length::Percent(1.0))
+                            .height(total_height)
+                    };
+                    let mut runtime = memory.runtime.lock().unwrap();
+                    runtime.show_styled(host, style, |ui| {
+                        if let Some((height, header)) = self.header.take() {
+                            ui.scope("header", |ui| {
+                                ui.frame(
+                                    Style::column()
+                                        .height(height)
+                                        .shrink(0.0)
+                                        .overflow(Overflow::Clip),
+                                    header,
+                                );
+                            });
+                        }
+                        ui.add(
+                            Frame::new()
+                                .height((offsets[range.start] - header_height).max(0.0))
+                                .shrink(0.0),
+                        );
+                        for index in range.clone() {
+                            let trailing_gap = if index + 1 < count { gap } else { 0.0 };
+                            ui.scope(keys[index], |ui| {
+                                if is_dynamic {
                                     ui.frame(
                                         Style::column()
-                                            .height(height)
-                                            .shrink(0.0)
-                                            .overflow(Overflow::Clip),
-                                        header,
+                                            .width(Length::Percent(1.0))
+                                            .margin_bottom(trailing_gap)
+                                            .shrink(0.0),
+                                        |ui| {
+                                            (self.row)(ui, index);
+                                        },
                                     );
-                                });
-                            }
-                            ui.add(
-                                Frame::new()
-                                    .height(offsets[range.start] - header_height)
-                                    .shrink(0.0),
-                            );
-                            for index in range.clone() {
-                                ui.scope(keys[index], |ui| {
+                                } else {
                                     ui.frame(
                                         Style::column()
-                                            .height(self.heights[index])
+                                            .width(Length::Percent(1.0))
+                                            .height(heights[index])
+                                            .margin_bottom(trailing_gap)
                                             .shrink(0.0)
                                             .overflow(Overflow::Clip),
                                         |ui| {
                                             (self.row)(ui, index);
                                         },
                                     );
-                                });
-                            }
-                            ui.add(
-                                Frame::new()
-                                    .height(offsets.last().unwrap() - offsets[range.end])
-                                    .shrink(0.0),
-                            );
-                        });
+                                }
+                            });
+                        }
+                        ui.add(
+                            Frame::new()
+                                .height((total_height - offsets[range.end]).max(0.0))
+                                .shrink(0.0),
+                        );
+                    });
+                    if is_dynamic {
+                        measured_children = runtime.root_child_heights();
+                    }
                 });
+
+                let mut next_top = output.state.offset.y;
+                if is_dynamic {
+                    if let Some(prev_inner) = memory.measured_inner_width
+                        && (inner_width - prev_inner).abs() > 0.5
+                    {
+                        memory.measured.clear();
+                    }
+                    memory.measured_width = Some(canvas.content_rect.width());
+                    memory.measured_inner_width = Some(inner_width);
+
+                    let row_child_offset = usize::from(has_header) + 1;
+                    let mut delta_above = 0.0_f32;
+                    let mut any_changed = false;
+                    for (offset_idx, row_index) in rendered_range.clone().enumerate() {
+                        let Some(&actual) = measured_children.get(row_child_offset + offset_idx)
+                        else {
+                            continue;
+                        };
+                        if !actual.is_finite() || actual <= 0.0 {
+                            continue;
+                        }
+                        let prev = heights[row_index];
+                        if (actual - prev).abs() > 0.25 {
+                            any_changed = true;
+                            if offsets[row_index] < next_top {
+                                delta_above += actual - prev;
+                            }
+                            heights[row_index] = actual;
+                            memory.measured.insert(keys[row_index], actual);
+                        } else if !memory.measured.contains_key(&keys[row_index]) {
+                            memory.measured.insert(keys[row_index], actual);
+                        }
+                    }
+
+                    if memory.measured.len() > keys.len().saturating_mul(2) + 64 {
+                        let live: AHashSet<egui::Id> = keys.iter().copied().collect();
+                        memory.measured.retain(|key, _| live.contains(key));
+                    }
+
+                    if any_changed {
+                        let new_offsets = offsets_with_gap(&heights, gap, header_height);
+                        let new_total = *new_offsets.last().unwrap();
+                        let user_scrolled_up = next_top < top - 1.0;
+                        if follow_end && was_at_bottom && !user_scrolled_up && reveal.is_none() {
+                            next_top = (new_total - viewport_height).max(0.0);
+                            memory.pending_offset = Some(next_top);
+                        } else if delta_above.abs() > 0.25 {
+                            next_top = (next_top + delta_above)
+                                .clamp(0.0, (new_total - viewport_height).max(0.0));
+                            memory.pending_offset = Some(next_top);
+                        }
+                        offsets = new_offsets;
+                        canvas.ui.ctx().request_repaint();
+                    }
+                }
+
                 memory.keys = keys;
                 memory.offsets = offsets;
-                memory.top = output.state.offset.y;
+                memory.top = next_top;
+                memory.viewport_height = viewport_height;
+                memory.initialized = true;
                 canvas
                     .ui
                     .ctx()
                     .data_mut(|data| data.insert_temp(memory_id, memory));
             },
         )
-        .grow(1.0)
         .min_height(0.0)
-        .overflow(Overflow::Clip)
+        .overflow(Overflow::Clip);
+
+        if !auto_height {
+            frame = frame.grow(1.0);
+        } else {
+            frame = frame.shrink(1.0);
+        }
+        frame
     }
 }
 
@@ -180,7 +420,13 @@ struct ListMemory {
     runtime: Arc<Mutex<Dgui>>,
     keys: Vec<egui::Id>,
     offsets: Vec<f32>,
+    measured: AHashMap<egui::Id, f32>,
+    measured_width: Option<f32>,
+    measured_inner_width: Option<f32>,
     top: f32,
+    viewport_height: f32,
+    pending_offset: Option<f32>,
+    initialized: bool,
 }
 
 impl Default for ListMemory {
@@ -189,16 +435,29 @@ impl Default for ListMemory {
             runtime: Arc::new(Mutex::new(Dgui::new())),
             keys: Vec::new(),
             offsets: vec![0.0],
+            measured: AHashMap::new(),
+            measured_width: None,
+            measured_inner_width: None,
             top: 0.0,
+            viewport_height: 0.0,
+            pending_offset: None,
+            initialized: false,
         }
     }
 }
 
-fn offsets(heights: &[f32]) -> Vec<f32> {
+fn resolve_dynamic_heights(keys: &[egui::Id], memory: &ListMemory, estimated: f32) -> Vec<f32> {
+    keys.iter()
+        .map(|key| memory.measured.get(key).copied().unwrap_or(estimated))
+        .collect()
+}
+
+fn offsets_with_gap(heights: &[f32], gap: f32, header_height: f32) -> Vec<f32> {
     let mut offsets = Vec::with_capacity(heights.len() + 1);
-    offsets.push(0.0);
-    for height in heights {
-        offsets.push(offsets.last().unwrap() + height);
+    offsets.push(header_height);
+    for (index, &height) in heights.iter().enumerate() {
+        let trailing = if index + 1 < heights.len() { gap } else { 0.0 };
+        offsets.push(offsets.last().unwrap() + height + trailing);
     }
     assert!(offsets.last().unwrap().is_finite());
     offsets
@@ -215,9 +474,11 @@ fn anchored_top(memory: &ListMemory, keys: &[egui::Id], offsets: &[f32]) -> f32 
         .min(memory.keys.len() - 1);
     if let Some(index) = keys.iter().position(|key| *key == memory.keys[anchor]) {
         return offsets[index]
-            + (memory.top - memory.offsets[anchor]).min(offsets[index + 1] - offsets[index]);
+            + (memory.top - memory.offsets[anchor])
+                .max(0.0)
+                .min(offsets[index + 1] - offsets[index]);
     }
-    let positions: ahash::AHashMap<_, _> = keys
+    let positions: AHashMap<_, _> = keys
         .iter()
         .enumerate()
         .map(|(index, key)| (*key, index))
@@ -252,6 +513,10 @@ fn visible_rows(offsets: &[f32], top: f32, bottom: f32) -> std::ops::Range<usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn offsets(heights: &[f32]) -> Vec<f32> {
+        offsets_with_gap(heights, 0.0, 0.0)
+    }
 
     #[test]
     fn mixed_rows_reveal_their_full_extent() {
@@ -333,5 +598,156 @@ mod tests {
             .drop_without_applying_deltas();
         assert_eq!(built.get(), 5);
         assert_eq!(row_two_top.get(), Some(10.0));
+    }
+
+    #[test]
+    fn dynamic_list_measures_variable_rows_bounds_construction_and_follows_end() {
+        let context = egui::Context::default();
+        context.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+        let mut gui = Dgui::new();
+        let real_heights: Vec<f32> = (0..500)
+            .map(|i| match i % 3 {
+                0 => 24.0,
+                1 => 72.0,
+                _ => 48.0,
+            })
+            .collect();
+        let built = std::cell::Cell::new(0_usize);
+        let last_row_bottom = std::cell::Cell::new(None::<f32>);
+
+        for _ in 0..3 {
+            built.set(0);
+            last_row_bottom.set(None);
+            context
+                .run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(300.0, 300.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |host| {
+                        gui.show_styled(host, Style::column().width(240.0).height(160.0), |ui| {
+                            ui.add(
+                                VirtualList::dynamic(
+                                    real_heights.len(),
+                                    40.0,
+                                    |index| index,
+                                    |ui, index| {
+                                        built.set(built.get() + 1);
+                                        let h = real_heights[index];
+                                        let last_row_bottom = &last_row_bottom;
+                                        let is_last = index + 1 == real_heights.len();
+                                        ui.add(Frame::new().height(h).shrink(0.0).on_response(
+                                            move |response| {
+                                                if is_last {
+                                                    last_row_bottom
+                                                        .set(Some(response.rect.bottom()));
+                                                }
+                                            },
+                                        ));
+                                    },
+                                )
+                                .gap(6.0)
+                                .follow_end(true)
+                                .frame(),
+                            );
+                        });
+                    },
+                )
+                .drop_without_applying_deltas();
+        }
+
+        // Only rows intersecting the 160pt viewport + overscan are constructed.
+        assert!(built.get() < 15, "built {} rows out of 500", built.get());
+        // The last row settles cleanly at the bottom of the 160pt viewport.
+        let bottom = last_row_bottom.get().expect("last row rendered");
+        assert!(
+            (bottom - 160.0).abs() <= 1.5,
+            "expected last row near viewport bottom 160.0, got {bottom}"
+        );
+    }
+
+    #[test]
+    fn dynamic_auto_height_sizes_to_measured_content_and_clamps_to_max_height() {
+        let context = egui::Context::default();
+        context.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+        let mut gui = Dgui::new();
+        let row_heights = [30.0_f32, 50.0, 40.0];
+
+        // Short list settles to exact measured content height (30 + 50 + 40 + 2*8 = 136).
+        for _ in 0..2 {
+            context
+                .run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(300.0, 400.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |host| {
+                        gui.show_styled(host, Style::column().width(240.0).max_height(300.0), |ui| {
+                            ui.add(
+                                VirtualList::dynamic(
+                                    row_heights.len(),
+                                    60.0,
+                                    |index| index,
+                                    |ui, index| {
+                                        ui.add(Frame::new().height(row_heights[index]).shrink(0.0));
+                                    },
+                                )
+                                .gap(8.0)
+                                .auto_height(true)
+                                .frame(),
+                            );
+                        });
+                    },
+                )
+                .drop_without_applying_deltas();
+        }
+        assert_eq!(gui.last_layout[0].1.height(), 136.0);
+        assert_eq!(gui.last_layout[1].1.height(), 136.0);
+
+        // Tall list clamps to max_height (200.0) without overflowing.
+        let mut tall_gui = Dgui::new();
+        for _ in 0..2 {
+            context
+                .run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(300.0, 400.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |host| {
+                        tall_gui.show_styled(
+                            host,
+                            Style::column().width(240.0).max_height(200.0),
+                            |ui| {
+                                ui.add(Frame::new().height(40.0).shrink(0.0));
+                                ui.add(
+                                    VirtualList::dynamic(
+                                        20,
+                                        50.0,
+                                        |index| index,
+                                        |ui, _| {
+                                            ui.add(Frame::new().height(50.0).shrink(0.0));
+                                        },
+                                    )
+                                    .gap(8.0)
+                                    .auto_height(true)
+                                    .frame(),
+                                );
+                            },
+                        );
+                    },
+                )
+                .drop_without_applying_deltas();
+        }
+        assert_eq!(tall_gui.last_layout[0].1.height(), 200.0);
+        assert_eq!(tall_gui.last_layout[2].1.height(), 160.0);
     }
 }

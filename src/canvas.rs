@@ -97,7 +97,7 @@ impl<'frame> Canvas<'_, 'frame> {
     }
 }
 
-type Measure<'a> = Box<dyn Fn(&egui::Context, MeasureInput) -> [f32; 2] + 'a>;
+type Measure<'a> = Box<dyn Fn(&egui::Context, egui::Id, MeasureInput) -> [f32; 2] + 'a>;
 type Paint<'a> = Box<dyn FnOnce(&mut Canvas<'_, 'a>) + 'a>;
 pub(crate) struct CanvasContent<'a> {
     pub measure: Measure<'a>,

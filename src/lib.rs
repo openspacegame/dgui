@@ -666,6 +666,16 @@ impl Dgui {
             }
         }
     }
+
+    pub(crate) fn root_child_heights(&self) -> Vec<f32> {
+        let Some(root) = self.layout_cache.nodes.first() else {
+            return Vec::new();
+        };
+        root.children
+            .iter()
+            .map(|&index| self.layout_cache.layouts[index].size.height)
+            .collect()
+    }
 }
 
 #[derive(Default)]
@@ -899,7 +909,7 @@ fn measure(
     };
     let natural = match &node.content {
         Content::Empty => [0.0; 2],
-        Content::Canvas(canvas) => (canvas.measure)(context, input),
+        Content::Canvas(canvas) => (canvas.measure)(context, node.id, input),
         Content::Text(text) => text.measure(context, input),
     };
     Size {
