@@ -1,7 +1,11 @@
 //! Text measurement and drawing share whitespace and line-breaking policies.
-use crate::{AvailableSpace, Frame, MeasureInput, Overflow};
+use crate::{AvailableSpace, Frame, MeasureInput, Overflow, Typography};
+use ahash::AHashMap;
 use egui::{Color32, FontFamily, FontId, FontSelection, TextStyle};
-use std::sync::Arc;
+use std::{
+    hash::{Hash, Hasher},
+    sync::{Arc, Mutex},
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Whitespace preservation and wrapping, following the named CSS modes.
@@ -356,23 +360,41 @@ impl Text {
         if !self.wraps() || !width.is_finite() || self.unwrapped(ctx, text).size().x <= width {
             return text.to_owned();
         }
+        const KERNING_MARGIN: f32 = 4.0;
         let mut lines = Vec::new();
         for paragraph in text.split('\n') {
             let mut line = String::new();
+            let mut line_width = 0.0_f32;
             for piece in self.pieces(paragraph) {
-                let candidate = format!("{line}{piece}");
-                if !line.is_empty()
-                    && self.unwrapped(ctx, self.line_end(&candidate)).size().x > width
-                {
-                    lines.push(self.line_end(&line).to_owned());
-                    line.clear();
+                let piece_width = self.unwrapped(ctx, piece).size().x;
+                if !line.is_empty() {
+                    if line_width + piece_width > width - KERNING_MARGIN {
+                        let candidate = format!("{line}{piece}");
+                        let exact = self.unwrapped(ctx, self.line_end(&candidate)).size().x;
+                        if exact > width {
+                            lines.push(self.line_end(&line).to_owned());
+                            line.clear();
+                            line_width = 0.0;
+                        } else {
+                            line_width = exact;
+                        }
+                    } else {
+                        line_width += piece_width;
+                    }
                 }
-                let piece = if line.is_empty() && !self.preserves_spaces() {
-                    piece.trim_start_matches([' ', '\t'])
+                let (piece, piece_trimmed_width) = if line.is_empty() && !self.preserves_spaces() {
+                    let trimmed = piece.trim_start_matches([' ', '\t']);
+                    let w = if trimmed.len() == piece.len() {
+                        piece_width
+                    } else {
+                        self.unwrapped(ctx, trimmed).size().x
+                    };
+                    (trimmed, w)
                 } else {
-                    piece
+                    (piece, piece_width)
                 };
                 if self.wrapping == OverflowWrap::Anywhere
+                    && piece_trimmed_width > width - KERNING_MARGIN
                     && self.unwrapped(ctx, self.line_end(piece)).size().x > width
                 {
                     for grapheme in piece.graphemes(true) {
@@ -385,7 +407,11 @@ impl Text {
                         }
                         line.push_str(grapheme);
                     }
+                    line_width = self.unwrapped(ctx, &line).size().x;
                 } else {
+                    if line.is_empty() {
+                        line_width = piece_trimmed_width;
+                    }
                     line.push_str(piece);
                 }
             }
@@ -653,27 +679,47 @@ impl Text {
         if ctx.fonts_mut(|fonts| fonts.layout_job(full_job)).size().x <= width {
             return paragraphs;
         }
+        const KERNING_MARGIN: f32 = 4.0;
         let mut lines = Vec::new();
         for para in paragraphs {
             let mut line: Option<std::ops::Range<usize>> = None;
+            let mut line_width = 0.0_f32;
             let para_slice = &norm.plain[para.clone()];
             let mut piece_start = 0;
             for (piece_end, _) in unicode_linebreak::linebreaks(para_slice) {
                 let abs_piece = (para.start + piece_start)..(para.start + piece_end);
                 piece_start = piece_end;
+                let piece_width =
+                    self.measure_span_range(ctx, norm, formats, base, abs_piece.clone());
                 if let Some(current) = &line {
-                    let candidate = self.trim_range_end(&norm.plain, current.start..abs_piece.end);
-                    if self.measure_span_range(ctx, norm, formats, base, candidate) > width {
-                        lines.push(self.trim_range_end(&norm.plain, current.clone()));
-                        line = None;
+                    if line_width + piece_width > width - KERNING_MARGIN {
+                        let candidate =
+                            self.trim_range_end(&norm.plain, current.start..abs_piece.end);
+                        let exact = self.measure_span_range(ctx, norm, formats, base, candidate);
+                        if exact > width {
+                            lines.push(self.trim_range_end(&norm.plain, current.clone()));
+                            line = None;
+                            line_width = 0.0;
+                        } else {
+                            line_width = exact;
+                        }
+                    } else {
+                        line_width += piece_width;
                     }
                 }
-                let piece = if line.is_none() {
-                    self.trim_range_start(&norm.plain, abs_piece)
+                let (piece, piece_trimmed_width) = if line.is_none() {
+                    let trimmed = self.trim_range_start(&norm.plain, abs_piece.clone());
+                    let w = if trimmed == abs_piece {
+                        piece_width
+                    } else {
+                        self.measure_span_range(ctx, norm, formats, base, trimmed.clone())
+                    };
+                    (trimmed, w)
                 } else {
-                    abs_piece
+                    (abs_piece, piece_width)
                 };
                 if self.wrapping == OverflowWrap::Anywhere
+                    && piece_trimmed_width > width - KERNING_MARGIN
                     && self.measure_span_range(
                         ctx,
                         norm,
@@ -699,7 +745,13 @@ impl Text {
                             None => g_start..g_end,
                         });
                     }
+                    line_width = line.as_ref().map_or(0.0, |current| {
+                        self.measure_span_range(ctx, norm, formats, base, current.clone())
+                    });
                 } else if !piece.is_empty() || line.is_some() {
+                    if line.is_none() {
+                        line_width = piece_trimmed_width;
+                    }
                     line = Some(match line {
                         Some(current) => current.start..piece.end,
                         None => piece,
@@ -714,53 +766,8 @@ impl Text {
         lines
     }
 
-    pub(crate) fn measure(&self, ctx: &egui::Context, input: MeasureInput) -> [f32; 2] {
-        let mut size = if let Some(spans) = &self.spans {
-            let norm = self.normalize_spans(spans);
-            let formats = self.span_formats(ctx, spans);
-            let base = self.base_format(ctx);
-            let width = input.known[0].unwrap_or_else(|| match input.available[0] {
-                AvailableSpace::MinContent => self.min_width_spans(ctx, &norm, &formats, &base),
-                AvailableSpace::MaxContent => f32::INFINITY,
-                AvailableSpace::Definite(width) => width,
-            });
-            let lines = self.wrapped_span_lines(ctx, &norm, &formats, &base, width.max(0.0));
-            let job = self.spans_job(
-                &norm,
-                &formats,
-                &base,
-                &lines,
-                self.halign(),
-                f32::INFINITY,
-            );
-            ctx.fonts_mut(|fonts| fonts.layout_job(job)).size()
-        } else {
-            let text = self.normalized();
-            let width = input.known[0].unwrap_or_else(|| match input.available[0] {
-                AvailableSpace::MinContent => self.min_width(ctx, &text),
-                AvailableSpace::MaxContent => f32::INFINITY,
-                AvailableSpace::Definite(width) => width,
-            });
-            let wrapped = self.wrapped(ctx, &text, width.max(0.0));
-            self.unwrapped(ctx, &wrapped).size()
-        };
-        if input.known[0].is_none() {
-            if let Some(samples) = &self.width_samples {
-                size.x = samples
-                    .iter()
-                    .map(|sample| self.unwrapped(ctx, sample).size().x)
-                    .fold(size.x, f32::max);
-            }
-        }
-        size.into()
-    }
-
-    pub(crate) fn paint(&self, ui: &mut egui::Ui, rect: egui::Rect, overflow: [Overflow; 2]) {
-        let ctx = ui.ctx();
-        let elide = self.overflow == TextOverflow::Ellipsis
-            && !self.wraps()
-            && overflow[0] != Overflow::Visible;
-        let galley = if let Some(spans) = &self.spans {
+    fn compute_galley(&self, ctx: &egui::Context, width: f32, elide: bool) -> Arc<egui::Galley> {
+        if let Some(spans) = &self.spans {
             let norm = self.normalize_spans(spans);
             let formats = self.span_formats(ctx, spans);
             let base = self.base_format(ctx);
@@ -772,13 +779,13 @@ impl Text {
                     &base,
                     &paragraphs,
                     self.halign(),
-                    rect.width(),
+                    width,
                 );
                 job.wrap.max_rows = 1;
                 job.wrap.break_anywhere = true;
                 job
             } else {
-                let lines = self.wrapped_span_lines(ctx, &norm, &formats, &base, rect.width());
+                let lines = self.wrapped_span_lines(ctx, &norm, &formats, &base, width);
                 self.spans_job(
                     &norm,
                     &formats,
@@ -797,14 +804,14 @@ impl Text {
                     text,
                     self.font_id(ctx),
                     self.tint(ctx),
-                    rect.width(),
+                    width,
                 );
                 job.halign = self.halign();
                 job.wrap.max_rows = 1;
                 job.wrap.break_anywhere = true;
                 ctx.fonts_mut(|fonts| fonts.layout_job(job))
             } else {
-                let wrapped = self.wrapped(ctx, &text, rect.width());
+                let wrapped = self.wrapped(ctx, &text, width);
                 let mut job = egui::text::LayoutJob::simple(
                     wrapped,
                     self.font_id(ctx),
@@ -814,7 +821,129 @@ impl Text {
                 job.halign = self.halign();
                 ctx.fonts_mut(|fonts| fonts.layout_job(job))
             }
+        }
+    }
+
+    fn layout_galley(&self, ctx: &egui::Context, width: f32, elide: bool) -> Arc<egui::Galley> {
+        let width_bits = width.to_bits();
+        let hash = self.cache_hash(width_bits, elide);
+        let cache = galley_cache(ctx);
+        {
+            let mut guard = cache.lock().unwrap();
+            if !guard.typography.matches(ctx) {
+                guard.reset(ctx);
+            } else if let Some(entry) = guard.galleys.get(&hash)
+                && entry.width_bits == width_bits
+                && entry.elide == elide
+                && entry.text == *self
+            {
+                return Arc::clone(&entry.galley);
+            }
+        }
+        let galley = self.compute_galley(ctx, width, elide);
+        let mut guard = cache.lock().unwrap();
+        if guard.galleys.len() >= MAX_CACHED_GALLEYS {
+            guard.galleys.clear();
+        }
+        guard.galleys.insert(
+            hash,
+            CachedGalley {
+                text: self.clone(),
+                width_bits,
+                elide,
+                galley: Arc::clone(&galley),
+            },
+        );
+        galley
+    }
+
+    fn cached_min_width(&self, ctx: &egui::Context) -> f32 {
+        let hash = self.cache_hash(0, false);
+        let cache = galley_cache(ctx);
+        {
+            let mut guard = cache.lock().unwrap();
+            if !guard.typography.matches(ctx) {
+                guard.reset(ctx);
+            } else if let Some((cached_text, width)) = guard.min_widths.get(&hash)
+                && cached_text == self
+            {
+                return *width;
+            }
+        }
+        let min_width = if let Some(spans) = &self.spans {
+            let norm = self.normalize_spans(spans);
+            let formats = self.span_formats(ctx, spans);
+            let base = self.base_format(ctx);
+            self.min_width_spans(ctx, &norm, &formats, &base)
+        } else {
+            let text = self.normalized();
+            self.min_width(ctx, &text)
         };
+        let mut guard = cache.lock().unwrap();
+        if guard.min_widths.len() >= MAX_CACHED_GALLEYS {
+            guard.min_widths.clear();
+        }
+        guard.min_widths.insert(hash, (self.clone(), min_width));
+        min_width
+    }
+
+    fn cache_hash(&self, width_bits: u32, elide: bool) -> u64 {
+        let mut hasher = ahash::AHasher::default();
+        self.value.hash(&mut hasher);
+        hash_font_selection(&self.font, &mut hasher);
+        self.family.hash(&mut hasher);
+        self.color.hash(&mut hasher);
+        (self.whitespace as u8).hash(&mut hasher);
+        (self.wrapping as u8).hash(&mut hasher);
+        (self.overflow as u8).hash(&mut hasher);
+        (self.align as u8).hash(&mut hasher);
+        if let Some(spans) = &self.spans {
+            spans.len().hash(&mut hasher);
+            for span in spans {
+                span.text.hash(&mut hasher);
+                if let Some(font) = &span.font {
+                    1_u8.hash(&mut hasher);
+                    hash_font_selection(font, &mut hasher);
+                } else {
+                    0_u8.hash(&mut hasher);
+                }
+                span.family.hash(&mut hasher);
+                span.color.hash(&mut hasher);
+                span.background.hash(&mut hasher);
+                span.italics.hash(&mut hasher);
+                span.underline.hash(&mut hasher);
+                span.strikethrough.hash(&mut hasher);
+            }
+        }
+        width_bits.hash(&mut hasher);
+        elide.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    pub(crate) fn measure(&self, ctx: &egui::Context, input: MeasureInput) -> [f32; 2] {
+        let width = input.known[0].unwrap_or_else(|| match input.available[0] {
+            AvailableSpace::MinContent => self.cached_min_width(ctx),
+            AvailableSpace::MaxContent => f32::INFINITY,
+            AvailableSpace::Definite(width) => width,
+        });
+        let mut size = self.layout_galley(ctx, width.max(0.0), false).size();
+        if input.known[0].is_none()
+            && let Some(samples) = &self.width_samples
+        {
+            size.x = samples
+                .iter()
+                .map(|sample| self.unwrapped(ctx, sample).size().x)
+                .fold(size.x, f32::max);
+        }
+        size.into()
+    }
+
+    pub(crate) fn paint(&self, ui: &mut egui::Ui, rect: egui::Rect, overflow: [Overflow; 2]) {
+        let ctx = ui.ctx();
+        let elide = self.overflow == TextOverflow::Ellipsis
+            && !self.wraps()
+            && overflow[0] != Overflow::Visible;
+        let galley = self.layout_galley(ctx, rect.width().max(0.0), elide);
         let x = match self.align {
             TextAlign::Start => rect.left(),
             TextAlign::Center => rect.center().x,
@@ -826,6 +955,64 @@ impl Text {
 
     pub(crate) fn value(&self) -> &str {
         &self.value
+    }
+}
+
+const MAX_CACHED_GALLEYS: usize = 1024;
+
+struct CachedGalley {
+    text: Text,
+    width_bits: u32,
+    elide: bool,
+    galley: Arc<egui::Galley>,
+}
+
+struct GalleyCache {
+    typography: Typography,
+    galleys: AHashMap<u64, CachedGalley>,
+    min_widths: AHashMap<u64, (Text, f32)>,
+}
+
+impl GalleyCache {
+    fn new(ctx: &egui::Context) -> Self {
+        Self {
+            typography: Typography::new(ctx),
+            galleys: AHashMap::new(),
+            min_widths: AHashMap::new(),
+        }
+    }
+
+    fn reset(&mut self, ctx: &egui::Context) {
+        self.typography = Typography::new(ctx);
+        self.galleys.clear();
+        self.min_widths.clear();
+    }
+}
+
+fn galley_cache(ctx: &egui::Context) -> Arc<Mutex<GalleyCache>> {
+    let id = egui::Id::new("dgui-galley-cache");
+    if let Some(existing) = ctx.data(|data| data.get_temp::<Arc<Mutex<GalleyCache>>>(id)) {
+        return existing;
+    }
+    let fresh = Arc::new(Mutex::new(GalleyCache::new(ctx)));
+    ctx.data_mut(|data| {
+        data.get_temp_mut_or_insert_with(id, || Arc::clone(&fresh))
+            .clone()
+    })
+}
+
+fn hash_font_selection(font: &FontSelection, hasher: &mut impl Hasher) {
+    match font {
+        FontSelection::Default => 0_u8.hash(hasher),
+        FontSelection::FontId(id) => {
+            1_u8.hash(hasher);
+            id.size.to_bits().hash(hasher);
+            id.family.hash(hasher);
+        }
+        FontSelection::Style(style) => {
+            2_u8.hash(hasher);
+            style.hash(hasher);
+        }
     }
 }
 

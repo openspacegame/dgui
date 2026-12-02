@@ -778,7 +778,8 @@ struct LayoutInput {
     text: Option<Text>,
 }
 
-struct Typography {
+#[derive(Clone)]
+pub(crate) struct Typography {
     style: std::sync::Arc<egui::Style>,
     definitions: egui::FontDefinitions,
     options: egui::epaint::text::TextOptions,
@@ -786,7 +787,7 @@ struct Typography {
 }
 
 impl Typography {
-    fn new(context: &egui::Context) -> Self {
+    pub(crate) fn new(context: &egui::Context) -> Self {
         let (definitions, options) =
             context.fonts(|fonts| (fonts.definitions().clone(), *fonts.options()));
         Self {
@@ -797,12 +798,13 @@ impl Typography {
         }
     }
 
-    fn matches(&self, context: &egui::Context) -> bool {
+    pub(crate) fn matches(&self, context: &egui::Context) -> bool {
         let style = context.global_style();
         if self.pixels_per_point != context.pixels_per_point()
             || self.style.text_styles != style.text_styles
             || self.style.override_font_id != style.override_font_id
             || self.style.override_text_style != style.override_text_style
+            || self.style.visuals.text_color() != style.visuals.text_color()
         {
             return false;
         }
@@ -971,24 +973,34 @@ fn render<'a>(
     } else {
         None
     };
-    if let Some(color) = background.or(node.style.background) {
-        ui.painter()
-            .rect_filled(rect, node.style.corner_radius, color.egui());
-    }
-    if node.style.border_width > 0.0 {
-        ui.painter().rect_stroke(
-            rect,
-            node.style.corner_radius,
-            egui::Stroke::new(node.style.border_width, node.style.border_color.egui()),
-            egui::StrokeKind::Inside,
-        );
+    if rect.intersects(parent_clip) {
+        if let Some(color) = background.or(node.style.background) {
+            ui.painter()
+                .rect_filled(rect, node.style.corner_radius, color.egui());
+        }
+        if node.style.border_width > 0.0 {
+            ui.painter().rect_stroke(
+                rect,
+                node.style.corner_radius,
+                egui::Stroke::new(node.style.border_width, node.style.border_color.egui()),
+                egui::StrokeKind::Inside,
+            );
+        }
     }
     ui.set_clip_rect(clip);
     if let Content::Text(text) = &node.content {
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), text.value())
         });
-        text.paint(ui, content_rect, node.style.effective_overflow());
+        let overflow = node.style.effective_overflow();
+        let visible_y = clip.is_positive()
+            && content_rect.max.y >= clip.min.y
+            && content_rect.min.y <= clip.max.y;
+        let visible_x = overflow[0] == Overflow::Visible
+            || (content_rect.max.x >= clip.min.x && content_rect.min.x <= clip.max.x);
+        if visible_y && visible_x {
+            text.paint(ui, content_rect, overflow);
+        }
     }
     let mut canvas_context = Canvas {
         ui,
